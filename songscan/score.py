@@ -10,6 +10,7 @@ import os
 import re
 from importlib.resources import files
 from typing import Literal, overload
+from xml.etree import ElementTree
 
 import verovio
 from music21 import converter, expressions, harmony, interval, layout, pitch, stream, tempo
@@ -67,12 +68,40 @@ _KEY_RE = re.compile(r"^\s*([A-Ga-g])([#♯b♭]?)(m|min|minor)?\s*$")
 def load(musicxml: str) -> stream.Score:
     """The score *musicxml* writes; ScanError if it isn't one."""
     try:
-        score = converter.parseData(musicxml, format="musicxml")
+        score = converter.parseData(_staffed(musicxml), format="musicxml")
     except Exception as error:  # music21 raises many kinds
         raise ScanError(f"This isn't MusicXML that can be read: {error}") from error
     if not isinstance(score, stream.Score) or not score.parts or not score.flatten().notes:
         raise ScanError("This MusicXML has no music in it.")
     return score
+
+
+def _staffed(musicxml: str) -> str:
+    """*musicxml* with each chord symbol and direction (dynamics, words,
+    tempo…) that doesn't say which staff it's on put on the first, as
+    MusicXML takes it to be, in a part of more than one staff (a piano's).
+    music21 puts such a mark on every staff of the part, so that it would be
+    drawn, and written out, once a staff. Unchanged if it isn't XML that can
+    be read (music21 then says why), or has no such part."""
+    try:
+        root = ElementTree.fromstring(musicxml)
+    except ElementTree.ParseError:
+        return musicxml
+    changed = False
+    for part in root.iter("part"):
+        if not any((s.text or "").strip() not in ("", "1") for s in part.iter("staves")):
+            continue
+        for measure in part.iter("measure"):
+            for mark in measure:
+                if mark.tag not in ("harmony", "direction") or mark.find("staff") is not None:
+                    continue
+                staff = ElementTree.Element("staff")
+                staff.text = "1"
+                # In its place: a direction's <sound> and <listening> come after it
+                after = next((i for i, child in enumerate(mark) if child.tag in ("sound", "listening")), None)
+                mark.insert(len(mark) if after is None else after, staff)
+                changed = True
+    return ElementTree.tostring(root, encoding="unicode") if changed else musicxml
 
 
 def to_musicxml(score: stream.Score) -> str:
@@ -183,9 +212,87 @@ def _chords_at(flat: stream.Stream) -> list[tuple[float, harmony.ChordSymbol]]:
     return sorted(found, key=lambda pair: pair[0])
 
 
+# Each kind of chord music21 knows, as charts write it after the root
+_KINDS = {
+    "major": "",
+    "minor": "m",
+    "augmented": "aug",
+    "diminished": "dim",
+    "dominant-seventh": "7",
+    "major-seventh": "maj7",
+    "minor-major-seventh": "m(maj7)",
+    "minor-seventh": "m7",
+    "augmented-major-seventh": "maj7#5",
+    "augmented-seventh": "7#5",
+    "half-diminished-seventh": "m7b5",
+    "diminished-seventh": "dim7",
+    "seventh-flat-five": "7b5",
+    "major-sixth": "6",
+    "minor-sixth": "m6",
+    "major-ninth": "maj9",
+    "dominant-ninth": "9",
+    "minor-major-ninth": "m(maj9)",
+    "minor-ninth": "m9",
+    "augmented-major-ninth": "maj9#5",
+    "augmented-dominant-ninth": "9#5",
+    "half-diminished-ninth": "m9b5",
+    "half-diminished-minor-ninth": "m7b5b9",
+    "diminished-ninth": "dim9",
+    "diminished-minor-ninth": "dim7b9",
+    "dominant-11th": "11",
+    "major-11th": "maj11",
+    "minor-major-11th": "m(maj11)",
+    "minor-11th": "m11",
+    "augmented-major-11th": "maj11#5",
+    "augmented-11th": "11#5",
+    "half-diminished-11th": "m11b5",
+    "diminished-11th": "dim11",
+    "major-13th": "maj13",
+    "dominant-13th": "13",
+    "minor-major-13th": "m(maj13)",
+    "minor-13th": "m13",
+    "augmented-major-13th": "maj13#5",
+    "augmented-dominant-13th": "13#5",
+    "half-diminished-13th": "m13b5",
+    "suspended-second": "sus2",
+    "suspended-fourth": "sus4",
+    "suspended-fourth-seventh": "7sus4",
+    "power": "5",
+    "pedal": "",
+}
+# Kinds with no seventh, to which a sharp or flat note is added as "addb9"
+# (with a seventh, as "7b9"; a natural one is "add9" to either)
+_TRIADS = {"major", "minor", "augmented", "diminished", "major-sixth", "minor-sixth", "power", "pedal"}
+_ACCIDENTALS = {-2: "bb", -1: "b", 0: "", 1: "#", 2: "##"}
+
+
 def chord_name(symbol: harmony.ChordSymbol) -> str:
-    """A chord symbol as charts write it: "Bb", not music21's "B-"."""
-    return re.sub(r"(^|/)([A-G])-", r"\1\2b", symbol.figure)
+    """A chord symbol as charts write it: "Bb", "Cadd9", "G7sus4", "D/F#",
+    not music21's "B-", "C add 9", "Gsus add b7". Its kind and the notes
+    added, altered or left out, not the text it was written with."""
+    kind = symbol.chordKind
+    root = symbol.root()
+    if kind not in _KINDS or root is None:
+        return re.sub(r"(^|/)([A-G])-", r"\1\2b", symbol.figure)
+    suffix = _KINDS[kind]
+    for change in symbol.getChordStepModifications():
+        semitones = int(change.interval.semitones) if change.interval else 0
+        accidental = _ACCIDENTALS.get(semitones, "")
+        degree = change.degree
+        if change.modType == "subtract":
+            suffix += f"(no{degree})"
+        elif change.modType == "add" and degree == 7 and kind.startswith("suspended-"):
+            # A seventh before the suspension: "7sus4", "maj7sus2"
+            suffix = ("7" if semitones < 0 else "maj7") + suffix
+        elif change.modType == "add" and kind == "major" and (degree, semitones) == (2, 0):
+            suffix += "2"
+        elif change.modType == "add" and (not accidental or kind in _TRIADS or kind.startswith("suspended-")):
+            suffix += f"add{accidental}{degree}"
+        else:
+            suffix += f"{accidental}{degree}"
+    bass = symbol.bass()
+    slash = f"/{_ascii(bass.name)}" if bass is not None and bass.name != root.name else ""
+    return f"{_ascii(root.name)}{suffix}{slash}"
 
 
 # --- Another key ---
